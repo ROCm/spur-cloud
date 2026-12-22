@@ -122,7 +122,7 @@ pub async fn get_usage_summary(
     let rows = sqlx::query_as::<_, Row>(
         r#"
         SELECT gpu_type,
-               COALESCE(SUM(gpu_seconds), 0) as total_seconds,
+               COALESCE(SUM(gpu_seconds), 0)::bigint as total_seconds,
                COUNT(*) as session_count
         FROM usage_records
         WHERE user_id = $1 AND start_time >= $2
@@ -153,4 +153,59 @@ pub async fn get_usage_summary(
         total_gpu_hours: total_gpu_seconds as f64 / 3600.0,
         by_gpu_type,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{migrations::run_migrations, user_repo::create_user};
+    use sqlx::postgres::PgPoolOptions;
+
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL: set DATABASE_URL"]
+    async fn usage_summary_adds_up_recorded_gpu_seconds() {
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+        // One connection, so that every table lives in its temporary schema.
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .unwrap();
+        sqlx::query("SET search_path TO pg_temp")
+            .execute(&pool)
+            .await
+            .unwrap();
+        run_migrations(&pool).await.unwrap();
+
+        let user = create_user(&pool, "a@example.com", "a", "x").await.unwrap();
+        let end = Utc::now();
+        for (gpu_type, gpu_count) in [("mi300x", 2), ("mi300x", 1), ("mi250", 1)] {
+            let session_id: Uuid = sqlx::query_scalar(
+                "INSERT INTO sessions (user_id, name, gpu_type, container_image)
+                 VALUES ($1, 's', $2, 'i') RETURNING id",
+            )
+            .bind(user.id)
+            .bind(gpu_type)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            let start = end - chrono::Duration::hours(1);
+            record_usage_start(&pool, user.id, session_id, gpu_type, gpu_count, start)
+                .await
+                .unwrap();
+            record_usage_end(&pool, session_id, end).await.unwrap();
+        }
+
+        let mut summary = get_usage_summary(&pool, user.id, None).await.unwrap();
+        summary
+            .by_gpu_type
+            .sort_by(|a, b| a.gpu_type.cmp(&b.gpu_type));
+        let by_type: Vec<_> = summary
+            .by_gpu_type
+            .iter()
+            .map(|u| (u.gpu_type.as_str(), u.gpu_seconds, u.session_count))
+            .collect();
+        assert_eq!(by_type, [("mi250", 3600, 1), ("mi300x", 10800, 2)]);
+        assert_eq!(summary.total_gpu_seconds, 14400);
+    }
 }
